@@ -376,7 +376,10 @@ PROVIDER_QBITTORRENT_PASSWORD: Final[str] = _get_env("PROVIDER_QBITTORRENT_PASSW
 PROVIDER_QBITTORRENT_SAVE_PATH: Final[str] = _get_env("PROVIDER_QBITTORRENT_SAVE_PATH", "/downloads/romm")
 PROVIDER_DOWNLOAD_PATH: Final[str] = _get_env("PROVIDER_DOWNLOAD_PATH", f"{ROMM_BASE_PATH}/provider-downloads")
 PROVIDER_MAX_CONCURRENT_HTTP: Final[int] = max(
-    1, min(8, safe_int(_get_env("PROVIDER_MAX_CONCURRENT_HTTP"), 2))
+    1, min(12, safe_int(_get_env("PROVIDER_MAX_CONCURRENT_HTTP"), 4))
+)
+PROVIDER_MAX_CONCURRENT_TORRENTS: Final[int] = max(
+    1, min(8, safe_int(_get_env("PROVIDER_MAX_CONCURRENT_TORRENTS"), 3))
 )
 PROVIDER_KEEP_SEEDING_MINUTES: Final[int] = max(
     0, safe_int(_get_env("PROVIDER_KEEP_SEEDING_MINUTES"), 0)

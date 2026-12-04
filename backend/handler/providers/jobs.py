@@ -24,6 +24,7 @@ from config import (
     PROVIDER_DOWNLOAD_PATH,
     PROVIDER_KEEP_SEEDING_MINUTES,
     PROVIDER_MAX_CONCURRENT_HTTP,
+    PROVIDER_MAX_CONCURRENT_TORRENTS,
     REDIS_URL,
 )
 from endpoints.responses.providers import (
@@ -1294,23 +1295,25 @@ def _recover_orphaned_jobs() -> None:
 
 
 def run_dispatcher() -> None:
-    """Singleton RQ worker loop orchestrating concurrent HTTP/index lanes and batched torrents."""
+    """Singleton RQ worker loop orchestrating concurrent HTTP/index lanes and multi-torrent batches."""
     lock = redis_client.lock(DISPATCHER_LOCK_KEY, timeout=300, blocking_timeout=2)
     if not lock.acquire(blocking=False):
         return
     try:
         _recover_orphaned_jobs()
         http_futures: dict[concurrent.futures.Future, str] = {}
-        torrent_future: concurrent.futures.Future | None = None
+        torrent_futures: dict[str, concurrent.futures.Future] = {}
         last_extend = time.monotonic()
 
         with (
             concurrent.futures.ThreadPoolExecutor(
-                max_workers=PROVIDER_MAX_CONCURRENT_HTTP + 2,
+                max_workers=PROVIDER_MAX_CONCURRENT_HTTP
+                + PROVIDER_MAX_CONCURRENT_TORRENTS
+                + 2,
                 thread_name_prefix="provider-worker",
             ) as pool,
             concurrent.futures.ThreadPoolExecutor(
-                max_workers=2,
+                max_workers=3,
                 thread_name_prefix="provider-finalize",
             ) as finalize_pool,
         ):
@@ -1322,19 +1325,21 @@ def run_dispatcher() -> None:
                         pass
                     last_extend = time.monotonic()
 
-                # Reap completed futures.
+                # Reap completed HTTP/index futures.
                 for fut in [f for f in http_futures if f.done()]:
                     http_futures.pop(fut, None)
                     try:
                         fut.result()
                     except Exception:
                         pass
-                if torrent_future is not None and torrent_future.done():
+
+                # Reap completed torrent batch futures.
+                for thash in [h for h, f in torrent_futures.items() if f.done()]:
+                    fut = torrent_futures.pop(thash)
                     try:
-                        torrent_future.result()
+                        fut.result()
                     except Exception:
                         pass
-                    torrent_future = None
 
                 # Query queued jobs ordered by priority DESC, created_at ASC.
                 with sync_session() as session:
@@ -1363,24 +1368,26 @@ def run_dispatcher() -> None:
 
                 active_ids = set(http_futures.values())
 
-                # Launch a batched torrent session if the torrent lane is idle.
-                if torrent_future is None:
-                    first_torrent = next(
-                        (
-                            item
-                            for item in queued_snapshot
-                            if item[2] == "torrent" and item[3]
-                        ),
-                        None,
-                    )
-                    if first_torrent is not None:
-                        target_hash = first_torrent[3]
+                # Launch concurrent batched torrent sessions up to PROVIDER_MAX_CONCURRENT_TORRENTS.
+                if len(torrent_futures) < PROVIDER_MAX_CONCURRENT_TORRENTS:
+                    seen_hashes: list[str] = []
+                    for _jid, _kind, method, thash, _payload in queued_snapshot:
+                        if (
+                            method == "torrent"
+                            and thash
+                            and thash not in torrent_futures
+                            and thash not in seen_hashes
+                        ):
+                            seen_hashes.append(thash)
+                    for target_hash in seen_hashes:
+                        if len(torrent_futures) >= PROVIDER_MAX_CONCURRENT_TORRENTS:
+                            break
                         batch = [
                             (jid, payload)
                             for jid, _kind, method, thash, payload in queued_snapshot
                             if method == "torrent" and thash == target_hash
                         ]
-                        torrent_future = pool.submit(
+                        torrent_futures[target_hash] = pool.submit(
                             _execute_torrent_batch, target_hash, batch, finalize_pool
                         )
 
@@ -1400,7 +1407,7 @@ def run_dispatcher() -> None:
                     http_futures[fut] = jid
                     active_ids.add(jid)
 
-                if not http_futures and torrent_future is None and not queued_snapshot:
+                if not http_futures and not torrent_futures and not queued_snapshot:
                     break
                 time.sleep(0.75)
     finally:
