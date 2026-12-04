@@ -417,6 +417,12 @@ def _qbit_ensure_torrent(client: httpx.Client, info_hash: str) -> None:
                 error_code="TORRENT_ERROR",
             )
         _qbit_stop(client, info_hash)
+        # Ensure incomplete files are never redirected to a global temp_path outside RomM's mount.
+        if any(t.get("download_path") for t in existing.json()):
+            client.post(
+                "torrents/setDownloadPath",
+                data={"hashes": info_hash, "downloadPath": ""},
+            )
         return
 
     cats = client.get("torrents/categories")
@@ -446,6 +452,7 @@ def _qbit_ensure_torrent(client: httpx.Client, info_hash: str) -> None:
             "paused": "true",
             "stopped": "true",
             "autoTMM": "false",
+            "useDownloadPath": "false",
             "contentLayout": "Original",
         },
         files={"torrents": ("manifest.torrent", data, "application/x-bittorrent")},
@@ -479,16 +486,23 @@ def _qbit_wait_metadata(
 def _resolve_torrent_file_path(selected_name: str, expected_size: int) -> Path:
     path = (Path(PROVIDER_DOWNLOAD_PATH) / safe_torrent_path(selected_name)).resolve()
     root = Path(PROVIDER_DOWNLOAD_PATH).resolve()
-    if (
-        not path.is_relative_to(root)
-        or not path.is_file()
-        or path.stat().st_size != expected_size
-    ):
+    if not path.is_relative_to(root):
         raise TransferError(
             "The download volume mapping does not match qBittorrent",
             error_code="TORRENT_ERROR",
         )
-    return path
+    # Wait briefly for qBittorrent to flush final pieces or strip .!qB extension after progress==1.0.
+    deadline = time.monotonic() + 15.0
+    while True:
+        if path.is_file() and path.stat().st_size == expected_size:
+            return path
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    raise TransferError(
+        "The download volume mapping does not match qBittorrent",
+        error_code="TORRENT_ERROR",
+    )
 
 
 def cleanup_torrent_if_unused(info_hash: str, *, delete_files: bool = True) -> None:
