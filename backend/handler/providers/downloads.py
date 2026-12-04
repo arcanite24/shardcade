@@ -417,13 +417,19 @@ def _qbit_ensure_torrent(client: httpx.Client, info_hash: str) -> None:
                 error_code="TORRENT_ERROR",
             )
         _qbit_stop(client, info_hash)
-        # Ensure incomplete files are never redirected to a global temp_path outside RomM's mount.
-        if any(t.get("download_path") for t in existing.json()):
+        # If an older torrent was added with a global incomplete download_path outside
+        # PROVIDER_QBITTORRENT_SAVE_PATH, re-add it cleanly with useDownloadPath=false.
+        if any(
+            t.get("download_path")
+            and t.get("download_path") != PROVIDER_QBITTORRENT_SAVE_PATH
+            for t in existing.json()
+        ):
             client.post(
-                "torrents/setDownloadPath",
-                data={"hashes": info_hash, "downloadPath": ""},
-            )
-        return
+                "torrents/delete",
+                data={"hashes": info_hash, "deleteFiles": "true"},
+            ).raise_for_status()
+        else:
+            return
 
     cats = client.get("torrents/categories")
     cats.raise_for_status()
