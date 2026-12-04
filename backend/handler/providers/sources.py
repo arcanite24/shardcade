@@ -1,20 +1,33 @@
 """Provider catalog adapters, with server-owned download descriptors."""
 
+from __future__ import annotations
+
+import asyncio
 import hashlib
 import html
 import json
 import re
+import time
 from typing import Literal
 from urllib.parse import unquote, urljoin, urlsplit
 from uuid import UUID
 
+import httpx
+
 from endpoints.responses.providers import (
+    ContentKind,
+    ProviderHealthItem,
     ProviderId,
     ProviderOption,
     ProviderResult,
     ProviderSearch,
+    ProviderSearchStatus,
 )
-from handler.providers.platforms import infer_platform, region_from_filename
+from handler.providers.platforms import (
+    infer_content_kind,
+    infer_platform,
+    region_from_filename,
+)
 from handler.redis_handler import async_cache
 from utils.context import ctx_httpx_client
 
@@ -31,6 +44,92 @@ DOWNLOAD_HOSTS = (
     "romstime.com",
     "moondl.com",
 )
+
+WEB_PROVIDERS: tuple[ProviderId, ...] = (
+    "romstime",
+    "edgeemu",
+    "axekin",
+    "startgame",
+    "vimm",
+)
+
+ROMSTIME_PLATFORMS_CACHE_KEY = "provider:romstime:platforms:v1"
+
+
+def provider_catalog(
+    *, torrent_configured: bool, index_ready: bool
+) -> list[ProviderHealthItem]:
+    """Static capability & configuration overview for every supported ROM provider."""
+    return [
+        ProviderHealthItem(
+            provider="minerva",
+            label="Minerva",
+            transport="torrent",
+            supports_platform=True,
+            supports_region=True,
+            configured=torrent_configured and index_ready,
+            status=(
+                "ok"
+                if (torrent_configured and index_ready)
+                else "unconfigured"
+                if not torrent_configured
+                else "degraded"
+            ),
+            message=(
+                None
+                if (torrent_configured and index_ready)
+                else "Configure qBittorrent to enable Minerva torrents"
+                if not torrent_configured
+                else "Sync the Minerva local index to search"
+            ),
+        ),
+        ProviderHealthItem(
+            provider="romstime",
+            label="RomsTime",
+            transport="http",
+            supports_platform=True,
+            supports_region=False,
+            configured=True,
+            status="ok",
+        ),
+        ProviderHealthItem(
+            provider="edgeemu",
+            label="EdgeEmu",
+            transport="http",
+            supports_platform=True,
+            supports_region=True,
+            configured=True,
+            status="ok",
+        ),
+        ProviderHealthItem(
+            provider="axekin",
+            label="Axekin",
+            transport="mixed",
+            supports_platform=True,
+            supports_region=True,
+            configured=True,
+            status="ok",
+        ),
+        ProviderHealthItem(
+            provider="startgame",
+            label="StartGame",
+            transport="mega",
+            supports_platform=True,
+            supports_region=True,
+            configured=True,
+            status="ok",
+        ),
+        ProviderHealthItem(
+            provider="vimm",
+            label="Vimm's Lair",
+            transport="verify",
+            supports_platform=True,
+            supports_region=True,
+            configured=True,
+            status="ok",
+            message="May require browser verification link",
+        ),
+    ]
 
 
 def download_url(value: str) -> str:
@@ -57,7 +156,11 @@ def strip_html(value: str) -> str:
 
 
 async def fetch_text(
-    url: str, *, data: dict | None = None, params: dict | None = None
+    url: str,
+    *,
+    data: dict | None = None,
+    params: dict | None = None,
+    timeout: float = 20,
 ) -> tuple[str, dict]:
     client = ctx_httpx_client.get()
     async with client.stream(
@@ -66,7 +169,7 @@ async def fetch_text(
         data=data,
         params=params,
         follow_redirects=True,
-        timeout=30,
+        timeout=timeout,
     ) as response:
         response.raise_for_status()
         chunks = bytearray()
@@ -102,14 +205,16 @@ def result(
     filename: str = "",
 ) -> ProviderResult:
     identity = hashlib.sha256((source_url + "|" + name).encode()).hexdigest()[:32]
+    clean_name = strip_html(name)
     return ProviderResult(
         id=f"{provider}:{identity}",
         provider=provider,
-        name=strip_html(name),
-        platform=platform or infer_platform(name),
-        region=region_from_filename(name),
+        name=clean_name,
+        platform=platform or infer_platform(clean_name),
+        region=region_from_filename(filename or clean_name),
         source_url=source_url,
         filename=filename,
+        content_kind=infer_content_kind(filename or clean_name),
         options=options,
     )
 
@@ -247,21 +352,61 @@ async def romstime_options(item: ProviderResult) -> ProviderResult:
     return item
 
 
+async def _romstime_platform_slug(platform: str) -> str | None:
+    try:
+        cached = await async_cache.get(ROMSTIME_PLATFORMS_CACHE_KEY)
+        if cached:
+            mapping = json.loads(cached)
+            return mapping.get(platform)
+    except Exception:
+        pass
+    return None
+
+
+async def _cache_romstime_platforms(text: str) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    try:
+        for p in romstime_data(text, "platforms"):
+            inferred = infer_platform(p.get("name", ""))
+            if inferred and p.get("slug"):
+                mapping[inferred] = p["slug"]
+        if mapping:
+            await async_cache.setex(
+                ROMSTIME_PLATFORMS_CACHE_KEY, 86400, json.dumps(mapping)
+            )
+    except Exception:
+        pass
+    return mapping
+
+
 async def search(
-    provider: ProviderId, query: str, platform: str, region: str, page: int, limit: int
+    provider: ProviderId,
+    query: str,
+    platform: str,
+    region: str,
+    page: int,
+    limit: int,
+    *,
+    content_kind: ContentKind | "" = "",
+    sort: str = "relevance",
+    timeout: float = 20,
 ) -> ProviderSearch:
     if not query.strip() and provider != "startgame":
         return ProviderSearch(items=[], total=0, page=page, limit=limit)
     if provider == "edgeemu":
         text, _ = await fetch_text(
-            "https://edgeemu.net/search.php", data={"search": query, "system": "all"}
+            "https://edgeemu.net/search.php",
+            data={"search": query, "system": "all"},
+            timeout=timeout,
         )
         items = parse_edge(text)
         remote_page = False
         total = len(items)
     elif provider == "vimm":
         text, _ = await fetch_text(
-            "https://vimm.net/vault/", params={"p": "list", "q": query}
+            "https://vimm.net/vault/",
+            params={"p": "list", "q": query},
+            timeout=timeout,
         )
         items = parse_vimm(text)
         if not items and ("Just a moment" in text or "challenge-platform" in text):
@@ -272,7 +417,9 @@ async def search(
         total = len(items)
     elif provider == "axekin":
         text, _ = await fetch_text(
-            "https://www.axekin.com/search", params={"q": query, "page": page}
+            "https://www.axekin.com/search",
+            params={"q": query, "page": page},
+            timeout=timeout,
         )
         match = re.search(r'data-page=["\'](.*?)["\']', text, re.DOTALL)
         if not match:
@@ -303,33 +450,28 @@ async def search(
         total = games.get("meta", {}).get("total", len(items))
         remote_page = True
     elif provider == "romstime":
-        if region:
-            raise ValueError("Choose the region in the RomsTime download options")
+        params: dict[str, str | int] = {"q": query, "page": page}
+        cached_slug = await _romstime_platform_slug(platform) if platform else None
+        if cached_slug:
+            params["platform"] = cached_slug
         text, _ = await fetch_text(
-            "https://romstime.com/search", params={"q": query, "page": page}
+            "https://romstime.com/search", params=params, timeout=timeout
         )
-        if platform:
-            slug = next(
-                (
-                    p["slug"]
-                    for p in romstime_data(text, "platforms")
-                    if infer_platform(p["name"]) == platform
-                ),
-                None,
-            )
+        if platform and not cached_slug:
+            mapping = await _cache_romstime_platforms(text)
+            slug = mapping.get(platform)
             if not slug:
-                raise ValueError("RomsTime does not support this platform")
+                return ProviderSearch(items=[], total=0, page=page, limit=24)
             text, _ = await fetch_text(
                 "https://romstime.com/search",
                 params={"q": query, "page": page, "platform": slug},
+                timeout=timeout,
             )
         items = parse_romstime(text)
         count = re.search(
             r"Found\s+(?:<!--.*?-->\s*)?([\d,]+)\s+(?:<!--.*?-->\s*)?games?", text
         )
-        if not count:
-            raise ValueError("RomsTime did not return its search count")
-        total = int(count[1].replace(",", ""))
+        total = int(count[1].replace(",", "")) if count else len(items)
         limit = 24
         remote_page = True
     elif provider == "startgame":
@@ -341,6 +483,7 @@ async def search(
                 "page": page,
                 "_fields": "id,link,slug,title,content",
             },
+            timeout=timeout,
         )
         items = []
         for post in json.loads(text):
@@ -362,17 +505,34 @@ async def search(
         remote_page = True
     else:
         raise ValueError("Unknown provider")
-    if remote_page and provider != "romstime" and (platform or region):
-        raise ValueError("This catalog does not support platform or region filters")
+
+    # Apply graceful client-side filtering instead of failing with 422.
     items = [
         r
         for r in items
-        if (not platform or r.platform == platform)
-        and (not region or region.casefold() in r.region.casefold())
+        if (not platform or not r.platform or r.platform == platform)
+        and (
+            not region
+            or provider == "romstime"
+            and r.region == "Unknown"
+            or region.casefold() in r.region.casefold()
+        )
+        and (not content_kind or r.content_kind == content_kind)
     ]
+
+    if sort == "size_desc":
+        items.sort(key=lambda r: (r.size is None, -(r.size or 0), r.name.casefold()))
+    elif sort == "size_asc":
+        items.sort(key=lambda r: (r.size is None, r.size or 0, r.name.casefold()))
+    elif sort == "name":
+        items.sort(key=lambda r: r.name.casefold())
+
     if not remote_page:
         total = len(items)
         items = items[(page - 1) * limit : page * limit]
+    elif platform or region or content_kind:
+        total = min(total, len(items)) if page == 1 and len(items) < limit else total
+
     for item in items:
         if provider == "romstime":
             # Keep version indices stable for already-open import dialogs.
@@ -383,4 +543,165 @@ async def search(
             await async_cache.setex(
                 f"provider:result:{item.id}", 86400, item.model_dump_json()
             )
-    return ProviderSearch(items=items, total=total, page=page, limit=limit)
+    return ProviderSearch(
+        items=items,
+        total=total,
+        page=page,
+        limit=limit,
+        provider_statuses=[
+            ProviderSearchStatus(provider=provider, status="ok", count=total)
+        ],
+    )
+
+
+async def search_all(
+    minerva_fn,
+    query: str,
+    platform: str,
+    region: str,
+    page: int,
+    limit: int,
+    *,
+    content_kind: ContentKind | "" = "",
+    sort: str = "relevance",
+    index_ready: bool = True,
+) -> ProviderSearch:
+    """Fan out search across Minerva and web providers concurrently with graceful partial results."""
+    if not query.strip():
+        if index_ready:
+            res = await minerva_fn(
+                query, platform, region, page, limit, content_kind=content_kind, sort=sort
+            )
+            res.provider_statuses = [
+                ProviderSearchStatus(provider="minerva", status="ok", count=res.total)
+            ]
+            return res
+        return ProviderSearch(items=[], total=0, page=page, limit=limit)
+
+    per_provider_limit = max(10, min(30, limit))
+    statuses: list[ProviderSearchStatus] = []
+    buckets: dict[ProviderId, list[ProviderResult]] = {}
+
+    async def run_one(pid: ProviderId) -> None:
+        t0 = time.monotonic()
+        try:
+            if pid == "minerva":
+                if not index_ready:
+                    statuses.append(
+                        ProviderSearchStatus(
+                            provider="minerva",
+                            status="skipped",
+                            message="Local index not synced",
+                        )
+                    )
+                    return
+                res = await asyncio.wait_for(
+                    minerva_fn(
+                        query,
+                        platform,
+                        region,
+                        page,
+                        per_provider_limit,
+                        content_kind=content_kind,
+                        sort=sort,
+                    ),
+                    timeout=5.0,
+                )
+            else:
+                res = await asyncio.wait_for(
+                    search(
+                        pid,
+                        query,
+                        platform,
+                        region,
+                        page,
+                        per_provider_limit,
+                        content_kind=content_kind,
+                        sort=sort,
+                        timeout=8.0,
+                    ),
+                    timeout=9.0,
+                )
+            buckets[pid] = res.items
+            statuses.append(
+                ProviderSearchStatus(
+                    provider=pid,
+                    status="ok",
+                    count=res.total,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+            )
+        except TimeoutError:
+            statuses.append(
+                ProviderSearchStatus(
+                    provider=pid,
+                    status="timeout",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    message="Timed out",
+                )
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            st: Literal["blocked", "error"] = (
+                "blocked" if "verification" in msg.lower() else "error"
+            )
+            statuses.append(
+                ProviderSearchStatus(
+                    provider=pid,
+                    status=st,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    message=msg,
+                )
+            )
+        except httpx.HTTPError as exc:
+            statuses.append(
+                ProviderSearchStatus(
+                    provider=pid,
+                    status="error",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    message=f"HTTP error ({type(exc).__name__})",
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            statuses.append(
+                ProviderSearchStatus(
+                    provider=pid,
+                    status="error",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    message=str(exc) or type(exc).__name__,
+                )
+            )
+
+    order: list[ProviderId] = ["minerva", *WEB_PROVIDERS]
+    await asyncio.gather(*(run_one(pid) for pid in order))
+
+    # Interleave results cleanly: Minerva + direct HTTP providers surface first.
+    merged: list[ProviderResult] = []
+    if sort == "relevance":
+        # Priority order: minerva, romstime, edgeemu, axekin, startgame, vimm
+        max_len = max((len(v) for v in buckets.values()), default=0)
+        for idx in range(max_len):
+            for pid in order:
+                items = buckets.get(pid)
+                if items and idx < len(items):
+                    merged.append(items[idx])
+    else:
+        for pid in order:
+            merged.extend(buckets.get(pid, []))
+        if sort == "size_desc":
+            merged.sort(key=lambda r: (r.size is None, -(r.size or 0), r.name.casefold()))
+        elif sort == "size_asc":
+            merged.sort(key=lambda r: (r.size is None, r.size or 0, r.name.casefold()))
+        elif sort == "name":
+            merged.sort(key=lambda r: r.name.casefold())
+
+    status_by_id = {s.provider: s for s in statuses}
+    ordered_statuses = [status_by_id[p] for p in order if p in status_by_id]
+    total = sum(s.count for s in ordered_statuses if s.status == "ok")
+    return ProviderSearch(
+        items=merged[:limit],
+        total=total,
+        page=page,
+        limit=limit,
+        provider_statuses=ordered_statuses,
+    )

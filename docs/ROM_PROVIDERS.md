@@ -70,11 +70,15 @@ its Web UI. Configure credentials using your deployment's secret environment fil
 
 ```dotenv
 ROM_PROVIDERS_ENABLED=true
-PROVIDER_QBITTORRENT_URL=http://romm-downloads:8080
+PROVIDER_QBITTORRENT_URL=http://qbittorrent:8091
 PROVIDER_QBITTORRENT_USERNAME=romm
 PROVIDER_QBITTORRENT_PASSWORD=
 PROVIDER_QBITTORRENT_SAVE_PATH=/downloads/romm
 PROVIDER_DOWNLOAD_PATH=/downloads/romm
+PROVIDER_MAX_CONCURRENT_HTTP=2
+PROVIDER_KEEP_SEEDING_MINUTES=0
+PROVIDER_STALL_TIMEOUT_SECONDS=1800
+PROVIDER_HTTP_RETRIES=4
 ```
 
 Set a real qBittorrent password privately. Mount the same staging storage at
@@ -83,28 +87,28 @@ qBittorrent path and `PROVIDER_DOWNLOAD_PATH` is the corresponding RomM path.
 The library's platform directories must be writable for imports. Keep enough free
 space for staging plus the final copy; MEGA also needs its encrypted staging file.
 Pre-create the shared save directory with ownership matching qBittorrent's runtime
-user. If RomM creates it as root with mode 0755, a downloader running as UID 1000
-cannot write there. Storage errors stop the job with an actionable permissions error.
+user. Storage errors stop the job with an actionable permissions error.
 
-RomM uses its existing low-priority RQ workers. Downloads run sequentially so two
-imports cannot change the same torrent's file priorities concurrently. Only torrents
-in the dedicated `romm-providers` category are managed; pre-existing torrents outside
-that category are rejected. Selection matches exact path and size, not an API index.
-Completed or cancelled transfers are stopped. Staged torrent data remains reusable;
-remove completed staging data through qBittorrent when no imports are active.
+Provider jobs are persisted in MariaDB (`provider_jobs`) and orchestrated by a
+singleton RQ dispatcher with concurrent HTTP/MEGA workers and a batched qBittorrent
+coordinator that downloads multiple queued files sharing the same Minerva torrent
+info-hash in a single torrent session. Only torrents in the dedicated
+`romm-providers` category are managed; pre-existing torrents outside that category
+are rejected. Finished provider torrents are removed from staging automatically
+when `PROVIDER_KEEP_SEEDING_MINUTES=0`, and stale staging files can also be
+reclaimed from the UI via `POST /api/providers/storage/prune`.
 
-The Downloads tab shows progress, errors, cancellation, and retry. Cancellation is
-cooperative; a waiting job is skipped when its turn reaches the worker. HTTP retries
-resume only with a matching strong ETag. Files are checked, copied through a temporary
-file, and registered with RomM. Compressed downloads extract their largest ROM file
-into staging first; the archive is not added to the library. Extraction is bounded by
-available disk space, and existing files are never overwritten. Once registered, a
-targeted unmatched scan uses the enabled metadata sources and the import waits for it
-to finish. A quick scan would skip metadata lookups for the already registered ROM.
-If metadata scanning fails, the imported ROM remains available and the job shows a
-warning. If database registration fails after publication, the error explicitly
-requests a library scan. Multi-file disc archives need manual import because choosing
-one track would lose the others.
+The Downloads tab receives real-time updates over Socket.IO (`provider:job_updated`
+and `provider:queue_changed`) with live transfer speed, ETA, seeders/peers, a
+4-stage pipeline indicator (Download, Extract, Import, Scan), pause/resume,
+move-to-top priority, bulk actions (retry failed, cancel queued, clear completed),
+and inline collision recovery (replace existing, keep both, or open existing ROM).
+Smart extraction (`extract_mode=auto`) keeps arcade ROMsets archived, extracts
+multi-file disc sets (`.cue`/`.bin`, `.gdi`, `.m3u`) and opaque console payloads
+(such as Xbox 360 STFS hex hashes and Title Updates) into cleanly named ROM
+folders, and extracts single-file archives directly. Library metadata scans are
+queued asynchronously onto RomM's dedicated scan worker so downloads are never
+blocked waiting for metadata lookups.
 
 ## API and handheld clients
 

@@ -147,3 +147,28 @@ def test_romstime_details_and_import_share_expanded_options(
         cache.get = AsyncMock(return_value=expanded.model_dump_json())
         assert asyncio.run(resolve(item.id)).options == expanded.options
         details.assert_awaited_once()
+
+
+def test_new_provider_control_endpoints_require_admin_and_dispatch(
+    client: TestClient, access_token: str
+):
+    headers = {"Authorization": f"Bearer {access_token}"}
+    with (
+        patch("endpoints.providers.ROM_PROVIDERS_ENABLED", True),
+        patch("endpoints.providers.jobs.bulk_action", return_value=3) as bulk,
+        patch("endpoints.providers.jobs.prune_unused_staging", return_value=(5, 1024)) as prune,
+    ):
+        res = client.post(
+            "/api/providers/jobs/bulk",
+            headers=headers,
+            json={"action": "clear_completed"},
+        )
+        assert res.status_code == 200
+        assert res.json() == {"affected": 3}
+        bulk.assert_called_once_with("clear_completed")
+
+        res = client.post("/api/providers/storage/prune", headers=headers)
+        assert res.status_code == 200
+        assert res.json() == {"removed_files": 5, "reclaimed_bytes": 1024}
+        prune.assert_called_once()
+

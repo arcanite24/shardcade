@@ -368,13 +368,25 @@ STREAMING_STATE_HISTORY_LIMIT: Final[int] = safe_int(
     _get_env("STREAMING_STATE_HISTORY_LIMIT"), 50
 )
 
-# SENTRY
+# ROM PROVIDERS
 ROM_PROVIDERS_ENABLED: Final[bool] = safe_str_to_bool(_get_env("ROM_PROVIDERS_ENABLED"))
 PROVIDER_QBITTORRENT_URL: Final[str] = _get_env("PROVIDER_QBITTORRENT_URL", "")
 PROVIDER_QBITTORRENT_USERNAME: Final[str] = _get_env("PROVIDER_QBITTORRENT_USERNAME", "")
 PROVIDER_QBITTORRENT_PASSWORD: Final[str] = _get_env("PROVIDER_QBITTORRENT_PASSWORD", "")
 PROVIDER_QBITTORRENT_SAVE_PATH: Final[str] = _get_env("PROVIDER_QBITTORRENT_SAVE_PATH", "/downloads/romm")
 PROVIDER_DOWNLOAD_PATH: Final[str] = _get_env("PROVIDER_DOWNLOAD_PATH", f"{ROMM_BASE_PATH}/provider-downloads")
+PROVIDER_MAX_CONCURRENT_HTTP: Final[int] = max(
+    1, min(8, safe_int(_get_env("PROVIDER_MAX_CONCURRENT_HTTP"), 2))
+)
+PROVIDER_KEEP_SEEDING_MINUTES: Final[int] = max(
+    0, safe_int(_get_env("PROVIDER_KEEP_SEEDING_MINUTES"), 0)
+)
+PROVIDER_STALL_TIMEOUT_SECONDS: Final[int] = max(
+    60, safe_int(_get_env("PROVIDER_STALL_TIMEOUT_SECONDS"), 1800)
+)
+PROVIDER_HTTP_RETRIES: Final[int] = max(
+    1, min(8, safe_int(_get_env("PROVIDER_HTTP_RETRIES"), 4))
+)
 
 SENTRY_DSN: Final[str | None] = _get_env("SENTRY_DSN")
 

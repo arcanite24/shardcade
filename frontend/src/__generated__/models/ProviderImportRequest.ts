@@ -8,4 +8,6 @@ export type ProviderImportRequest = {
   platform_id: number;
   verified_url?: string | null;
   mega_node_id?: string | null;
+  collision_policy?: "skip" | "overwrite" | "rename";
+  extract_mode?: "auto" | "single" | "folder" | "keep_archive";
 };

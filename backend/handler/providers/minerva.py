@@ -1,30 +1,44 @@
 """Search an atomic SQLite FTS index built from Minerva's torrent manifests."""
 
+from __future__ import annotations
+
 import hashlib
+import json
 import os
 import re
 import sqlite3
+import threading
 import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from config import RESOURCES_BASE_PATH
-from endpoints.responses.providers import ProviderOption, ProviderResult, ProviderSearch
+from endpoints.responses.providers import (
+    ContentKind,
+    ProviderOption,
+    ProviderResult,
+    ProviderSearch,
+)
 from handler.providers.platforms import (
+    infer_content_kind,
     infer_platform,
     normalize,
     region_from_filename,
     title_from_filename,
 )
+from utils.context import create_httpx_client
 
 MINERVA_CDN = "https://cdn.minerva-archive.org/torrents/"
 INDEX_ROOT = Path(RESOURCES_BASE_PATH) / "providers" / "minerva"
 MAX_TORRENT_BYTES = 128 * 1024 * 1024
 MAX_INDEX_BYTES = 2 * 1024 * 1024 * 1024
+
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 
 def safe_torrent_path(value: str) -> str:
@@ -157,6 +171,31 @@ def _create_schema(db: sqlite3.Connection) -> None:
     """)
 
 
+def parse_bundle_version(filename: str) -> int | None:
+    match = re.fullmatch(r"Minerva_Myrient - ALL - v(\d+)\.zip", filename)
+    return int(match[1]) if match else None
+
+
+def latest_remote_bundle(*, timeout: float = 20) -> tuple[int, str]:
+    with create_httpx_client() as client:
+        response = client.get(MINERVA_CDN, timeout=timeout)
+        response.raise_for_status()
+        links = [
+            unquote(link)
+            for link in re.findall(
+                r'href="([^"/]+\.zip)"', response.text, re.IGNORECASE
+            )
+        ]
+    candidates = [
+        (version, link)
+        for link in links
+        if (version := parse_bundle_version(link)) is not None
+    ]
+    if not candidates:
+        raise ValueError("Minerva did not publish a manifest bundle")
+    return max(candidates)
+
+
 def build_index(
     bundle: Path, report: Callable[..., None], root: Path = INDEX_ROOT
 ) -> int:
@@ -165,6 +204,7 @@ def build_index(
     torrents = root / "torrents"
     torrents.mkdir(exist_ok=True)
     staging = root / "index.building.sqlite"
+    bundle_version = parse_bundle_version(bundle.name)
     with zipfile.ZipFile(bundle) as archive, _connect(staging) as db:
         _create_schema(db)
         members = [m for m in archive.infolist() if m.filename.endswith(".torrent")]
@@ -241,6 +281,12 @@ def build_index(
         count = db.execute("SELECT count(*) FROM entries").fetchone()[0]
         if count == 0:
             raise ValueError("No files found in Minerva manifest bundle")
+        platforms = [
+            r[0]
+            for r in db.execute(
+                "SELECT DISTINCT platform FROM entries WHERE platform != '' ORDER BY platform"
+            )
+        ]
         report(phase="optimizing", progress=0.99, records=count)
         db.execute("INSERT INTO search(search) VALUES('rebuild')")
         db.execute("INSERT INTO search(search) VALUES('optimize')")
@@ -248,30 +294,95 @@ def build_index(
             "INSERT OR REPLACE INTO metadata VALUES ('indexed_at', ?)",
             (datetime.now(UTC).isoformat(),),
         )
+        db.execute(
+            "INSERT OR REPLACE INTO metadata VALUES ('records', ?)",
+            (str(count),),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO metadata VALUES ('platforms', ?)",
+            (json.dumps(platforms),),
+        )
+        if bundle_version is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO metadata VALUES ('bundle_version', ?)",
+                (str(bundle_version),),
+            )
         db.commit()
         if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
             raise ValueError("Minerva index integrity check failed")
     os.replace(staging, root / "index.sqlite")
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
     return count
 
 
-def index_status(root: Path = INDEX_ROOT) -> dict:
-    if not (root / "index.sqlite").exists():
-        return {"index_ready": False, "records": 0, "platforms": []}
-    with _connect(root / "index.sqlite", readonly=True) as db:
+def _local_bundle_version(root: Path) -> int | None:
+    versions = [
+        v
+        for p in root.glob("Minerva_Myrient - ALL - v*.zip")
+        if (v := parse_bundle_version(p.name)) is not None
+    ]
+    return max(versions) if versions else None
+
+
+def index_status(root: Path = INDEX_ROOT) -> dict[str, Any]:
+    """Return Minerva index stats cached by (mtime_ns, size) to avoid 2.4M-row scans."""
+    db_path = root / "index.sqlite"
+    if not db_path.exists():
         return {
-            "index_ready": True,
-            "records": db.execute("SELECT count(*) FROM entries").fetchone()[0],
-            "indexed_at": db.execute(
-                "SELECT value FROM metadata WHERE key='indexed_at'"
-            ).fetchone()[0],
-            "platforms": [
+            "index_ready": False,
+            "records": 0,
+            "indexed_at": None,
+            "index_version": None,
+            "platforms": [],
+        }
+    st = db_path.stat()
+    cache_key = (str(db_path), st.st_mtime_ns, st.st_size)
+    with _STATUS_CACHE_LOCK:
+        cached = _STATUS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+    with _connect(db_path, readonly=True) as db:
+        meta = {
+            row["key"]: row["value"]
+            for row in db.execute("SELECT key, value FROM metadata")
+        }
+        records = (
+            int(meta["records"])
+            if "records" in meta and meta["records"].isdigit()
+            else db.execute("SELECT count(*) FROM entries").fetchone()[0]
+        )
+        if "platforms" in meta:
+            try:
+                platforms = json.loads(meta["platforms"])
+            except ValueError:
+                platforms = []
+        else:
+            platforms = [
                 r[0]
                 for r in db.execute(
                     "SELECT DISTINCT platform FROM entries WHERE platform != '' ORDER BY platform"
                 )
-            ],
+            ]
+        version_str = meta.get("bundle_version")
+        index_version = (
+            int(version_str)
+            if version_str and version_str.isdigit()
+            else _local_bundle_version(root)
+        )
+        result = {
+            "index_ready": True,
+            "records": records,
+            "indexed_at": meta.get("indexed_at"),
+            "index_version": index_version,
+            "platforms": platforms,
         }
+    with _STATUS_CACHE_LOCK:
+        if len(_STATUS_CACHE) > 8:
+            _STATUS_CACHE.clear()
+        _STATUS_CACHE[cache_key] = result
+    return dict(result)
 
 
 def _result(row: sqlite3.Row) -> ProviderResult:
@@ -286,6 +397,7 @@ def _result(row: sqlite3.Row) -> ProviderResult:
         filename=row["filename"],
         size=row["size"],
         source_url=MINERVA_CDN,
+        content_kind=infer_content_kind(row["filename"], row["collection"]),
         options=[
             ProviderOption(
                 label="Minerva torrent",
@@ -305,6 +417,9 @@ def search_index(
     page: int,
     limit: int,
     root: Path = INDEX_ROOT,
+    *,
+    content_kind: ContentKind | "" = "",
+    sort: str = "relevance",
 ) -> ProviderSearch:
     if not 1 <= page <= 10000 or not 1 <= limit <= 100:
         raise ValueError("Invalid search pagination")
@@ -327,10 +442,38 @@ def search_index(
             + "%"
         )
     predicate = "WHERE " + " AND ".join(where) if where else ""
-    order = (
-        "bm25(search, 5.0, 1.0, 0.2), entries.id" if words else "title_norm, entries.id"
-    )
+    if sort == "size_desc":
+        order = "entries.size DESC, entries.id"
+    elif sort == "size_asc":
+        order = "entries.size ASC, entries.id"
+    elif sort == "name":
+        order = "title_norm ASC, entries.id"
+    else:
+        order = (
+            "bm25(search, 5.0, 1.0, 0.2), entries.id"
+            if words
+            else "title_norm, entries.id"
+        )
     with _connect(root / "index.sqlite", readonly=True) as db:
+        if content_kind:
+            # Fetch a bounded window and post-filter by inferred content_kind.
+            rows = db.execute(
+                f"SELECT entries.* FROM entries {joins} {predicate} ORDER BY {order} LIMIT 1000",
+                params,
+            ).fetchall()
+            filtered = [
+                _result(r)
+                for r in rows
+                if infer_content_kind(r["filename"], r["collection"]) == content_kind
+            ]
+            total = len(filtered)
+            start = (page - 1) * limit
+            return ProviderSearch(
+                items=filtered[start : start + limit],
+                total=total,
+                page=page,
+                limit=limit,
+            )
         total = db.execute(
             f"SELECT count(*) FROM entries {joins} {predicate}", params
         ).fetchone()[0]

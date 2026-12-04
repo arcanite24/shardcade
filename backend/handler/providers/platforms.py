@@ -3,6 +3,8 @@ from functools import lru_cache
 
 from unidecode import unidecode
 
+from endpoints.responses.providers import ContentKind
+
 
 def normalize(value: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", unidecode(value).lower()))
@@ -11,7 +13,9 @@ def normalize(value: str) -> str:
 # Longer names precede their parent system (Game Boy Color before Game Boy).
 PLATFORM_ALIASES = {
     "Nintendo 3DS": "3ds",
+    "New Nintendo 3DS": "3ds",
     "Nintendo DS": "nds",
+    "Nintendo DSi": "nds",
     "Game Boy Advance": "gba",
     "Game Boy Color": "gbc",
     "Game Boy": "gb",
@@ -21,6 +25,7 @@ PLATFORM_ALIASES = {
     "Nintendo Entertainment System": "nes",
     "Famicom Disk System": "fds",
     "GameCube": "ngc",
+    "Nintendo GameCube": "ngc",
     "Wii U": "wiiu",
     "Wii": "wii",
     "Nintendo Switch": "switch",
@@ -32,15 +37,20 @@ PLATFORM_ALIASES = {
     "Sega CD": "segacd",
     "Mega CD": "segacd",
     "32X": "sega32",
+    "Sega Saturn": "saturn",
     "Saturn": "saturn",
+    "Sega Dreamcast": "dc",
     "Dreamcast": "dc",
     "PlayStation Portable": "psp",
     "PlayStation Vita": "psvita",
+    "PS Vita": "psvita",
     "PlayStation 2": "ps2",
     "PlayStation 3": "ps3",
     "PlayStation 4": "ps4",
+    "PlayStation 5": "ps5",
     "PlayStation": "psx",
     "Xbox 360": "xbox360",
+    "Xbox One": "xboxone",
     "Xbox": "xbox",
     "Atari 2600": "atari2600",
     "Atari 5200": "atari5200",
@@ -61,6 +71,7 @@ PLATFORM_ALIASES = {
     "MAME": "arcade",
     "Arcade": "arcade",
     "FinalBurn": "arcade",
+    "FBNeo": "arcade",
     "MSX2": "msx2",
     "MSX": "msx",
     "Sharp X68000": "sharp-x68000",
@@ -74,14 +85,27 @@ PLATFORM_ALIASES = {
     "Vectrex": "vectrex",
     "PC-FX": "pc-fx",
     "PSP": "psp",
+    "PSVITA": "psvita",
     "GBA": "gba",
     "GBC": "gbc",
     "SNES": "snes",
     "NES": "nes",
+    "PSX": "psx",
     "PS1": "psx",
     "PS2": "ps2",
     "PS3": "ps3",
+    "PS4": "ps4",
     "N64": "n64",
+    "3DS": "3ds",
+    "NDS": "nds",
+    "WIIU": "wiiu",
+    "NSW": "switch",
+    "SWITCH": "switch",
+    "GCN": "ngc",
+    "NGC": "ngc",
+    "XBOX360": "xbox360",
+    "SMS": "sms",
+    "TG16": "turbografx16",
 }
 
 
@@ -112,3 +136,41 @@ def region_from_filename(filename: str) -> str:
         re.IGNORECASE,
     )
     return ", ".join(dict.fromkeys(regions)) or "Unknown"
+
+
+_DLC_PATTERN = re.compile(
+    r"(\((?:addon|add-on|dlc|expansion|bonus|theme|avatar|soundtrack|ost)\)|"
+    r"\b(?:car pack|track pack|expansion pack|season pass|map pack|dlc pack|"
+    r"bonus pack|collector'?s edition pack|vip membership|booster pack|add-on)\b)",
+    re.IGNORECASE,
+)
+_UPDATE_PATTERN = re.compile(
+    r"(\((?:title update|update|patch|tu\d+|v\d+(?:\.\d+)*)\)|\btitle update\b)",
+    re.IGNORECASE,
+)
+_DEMO_PATTERN = re.compile(
+    r"(\((?:demo|beta|proto|prototype|sample|kiosk|preview|trial)\b)",
+    re.IGNORECASE,
+)
+_BIOS_PATTERN = re.compile(
+    r"(\[bios\]|\((?:bios|firmware|system)\b|\bbios\b)",
+    re.IGNORECASE,
+)
+
+
+def infer_content_kind(filename: str, collection: str = "") -> ContentKind:
+    """Classify a ROM filename/collection as base game, DLC, update, demo, or BIOS."""
+    text = f"{filename} {collection}"
+    if _BIOS_PATTERN.search(text):
+        return "bios"
+    if _UPDATE_PATTERN.search(filename) or "title updates" in collection.lower():
+        return "update"
+    if (
+        _DLC_PATTERN.search(filename)
+        or "digital" in collection.lower()
+        and ("dlc" in collection.lower() or "addon" in collection.lower())
+    ):
+        return "dlc"
+    if _DEMO_PATTERN.search(filename):
+        return "demo"
+    return "game"

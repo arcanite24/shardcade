@@ -19,6 +19,12 @@ from handler.providers.downloads import (
     selected_torrent_file,
     torrent_download,
 )
+from handler.providers.extraction import (
+    CollisionError,
+    choose_extraction_plan,
+    extract_archive_to_folder,
+    publish_artifact,
+)
 from handler.providers.jobs import import_rom, scan_imported_rom, status
 from handler.providers.mega import decrypt_file, xor
 from handler.providers.minerva import (
@@ -28,12 +34,14 @@ from handler.providers.minerva import (
     parse_torrent,
     search_index,
 )
+from handler.providers.platforms import infer_content_kind, infer_platform
 from handler.providers.sources import (
     download_url,
     parse_edge,
     parse_romstime,
     parse_vimm,
     romstime_options,
+    search_all,
 )
 from utils.zip_cache import ensure_zipfile_writable
 
@@ -458,6 +466,176 @@ class ProviderChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decrypt_file(source, destination, node_key, lambda **_: None)
             self.assertFalse(destination.exists())
+
+    def test_smart_extraction_plan_for_xbox360_dlc_multifile_and_arcade(self):
+        # Xbox 360 STFS opaque 40-char hex DLC should extract to a titled folder.
+        dlc_plan = choose_extraction_plan(
+            "Forza Motorsport 4 - Limited Collector's Edition Pack.zip",
+            [("00000002/94C659329A894CFA993A7812251D576B679DA1894D", 366_800_000)],
+            platform_slug="xbox360",
+        )
+        self.assertEqual(dlc_plan.strategy, "folder")
+        self.assertEqual(
+            dlc_plan.target_name,
+            "Forza Motorsport 4 - Limited Collector's Edition Pack",
+        )
+
+        # Bare top-level opaque hex hash also wraps in a titled folder.
+        bare_hex = choose_extraction_plan(
+            "Forza Motorsport 4 - Launch Track Pack.zip",
+            [("D1DADAA63AB240414B1F622085D1F510E88B69664D", 170_100_000)],
+            platform_slug="xbox360",
+        )
+        self.assertEqual(bare_hex.strategy, "folder")
+        self.assertEqual(bare_hex.target_name, "Forza Motorsport 4 - Launch Track Pack")
+
+        # Multi-file .cue + .bin extracts to folder instead of failing.
+        cue_plan = choose_extraction_plan(
+            "Castlevania (USA).zip",
+            [("Castlevania (USA).cue", 512), ("Castlevania (USA) (Track 1).bin", 500_000)],
+            platform_slug="psx",
+        )
+        self.assertEqual(cue_plan.strategy, "folder")
+        self.assertEqual(cue_plan.target_name, "Castlevania (USA)")
+
+        # Arcade ROMsets remain archived.
+        arcade_plan = choose_extraction_plan(
+            "mslug.zip", [("201-p1.p1", 1024)], platform_slug="arcade"
+        )
+        self.assertEqual(arcade_plan.strategy, "keep_archive")
+        self.assertEqual(arcade_plan.target_name, "mslug.zip")
+
+        # Standard single-ROM archive extracts the single ROM file.
+        single_plan = choose_extraction_plan(
+            "Pokemon Emerald (USA).zip",
+            [("Pokemon Emerald (USA).gba", 16_777_216), ("readme.txt", 128)],
+            platform_slug="gba",
+        )
+        self.assertEqual(single_plan.strategy, "single")
+        self.assertEqual(single_plan.target_name, "Pokemon Emerald (USA).gba")
+
+    def test_extract_folder_and_publish_collision_policies(self):
+        archive = self.root / "Forza DLC.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("wrapper/00000002/94C659329A894CFA993A7812251D576B679DA1894D", b"stfs")
+            zf.writestr("__MACOSX/._junk", b"junk")
+
+        dest_folder = self.root / "out" / "Forza DLC"
+        extract_archive_to_folder(archive, dest_folder)
+        self.assertEqual(
+            (dest_folder / "00000002" / "94C659329A894CFA993A7812251D576B679DA1894D").read_bytes(),
+            b"stfs",
+        )
+        self.assertFalse((dest_folder / "__MACOSX").exists())
+
+        lib = self.root / "lib"
+        first = publish_artifact(dest_folder, lib, "Forza DLC", lambda **_: None)
+        self.assertEqual(first.name, "Forza DLC")
+
+        with self.assertRaises(CollisionError):
+            publish_artifact(
+                dest_folder, lib, "Forza DLC", lambda **_: None, collision_policy="skip"
+            )
+
+        renamed = publish_artifact(
+            dest_folder, lib, "Forza DLC", lambda **_: None, collision_policy="rename"
+        )
+        self.assertEqual(renamed.name, "Forza DLC (2)")
+
+        (dest_folder / "00000002" / "94C659329A894CFA993A7812251D576B679DA1894D").write_bytes(
+            b"stfs-v2"
+        )
+        replaced = publish_artifact(
+            dest_folder, lib, "Forza DLC", lambda **_: None, collision_policy="overwrite"
+        )
+        self.assertEqual(replaced.name, "Forza DLC")
+        self.assertEqual(
+            (lib / "Forza DLC" / "00000002" / "94C659329A894CFA993A7812251D576B679DA1894D").read_bytes(),
+            b"stfs-v2",
+        )
+
+    def test_content_kind_and_platform_aliases(self):
+        self.assertEqual(
+            infer_content_kind("Forza Motorsport 4 - Porsche Expansion Pack.zip"),
+            "dlc",
+        )
+        self.assertEqual(
+            infer_content_kind("Forza Horizon (World) (v4) (Title Update).zip"),
+            "update",
+        )
+        self.assertEqual(infer_content_kind("Mario Kart 7 (USA).3ds"), "game")
+        self.assertEqual(infer_platform("Nintendo Switch NSW"), "switch")
+        self.assertEqual(infer_platform("GCN GameCube"), "ngc")
+        self.assertEqual(infer_platform("PSX"), "psx")
+
+    def test_http_download_retries_transient_503(self):
+        calls = 0
+
+        def respond(_request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/octet-stream",
+                    "content-length": "4",
+                },
+                content=b"roms",
+            )
+
+        target = self.root / "retry-file"
+        with (
+            patch(
+                "handler.providers.downloads.create_httpx_client",
+                side_effect=lambda: httpx.Client(transport=httpx.MockTransport(respond)),
+            ),
+            patch("handler.providers.downloads.time.sleep"),
+        ):
+            name = http_download(
+                "https://edgeemu.net/download/Game.gba",
+                target,
+                lambda **_: None,
+                max_attempts=3,
+            )
+        self.assertEqual(calls, 2)
+        self.assertEqual(name, "Game.gba")
+        self.assertEqual(target.read_bytes(), b"roms")
+
+    def test_search_all_returns_partial_results_when_provider_fails(self):
+        import asyncio
+        from endpoints.responses.providers import ProviderResult, ProviderSearch
+
+        async def fake_minerva(*_args, **_kwargs):
+            return ProviderSearch(
+                items=[
+                    ProviderResult(
+                        id="minerva:1:0",
+                        provider="minerva",
+                        name="Forza Motorsport 4",
+                        platform="xbox360",
+                        source_url="https://cdn.minerva-archive.org/torrents/",
+                    )
+                ],
+                total=1,
+                page=1,
+                limit=20,
+            )
+
+        async def fake_web(provider, *_args, **_kwargs):
+            if provider == "vimm":
+                raise ValueError("Vimm requires browser verification")
+            return ProviderSearch(items=[], total=0, page=1, limit=20)
+
+        with patch("handler.providers.sources.search", side_effect=fake_web):
+            res = asyncio.run(
+                search_all(fake_minerva, "forza", "", "", 1, 20, index_ready=True)
+            )
+        self.assertEqual(len(res.items), 1)
+        by_provider = {s.provider: s.status for s in res.provider_statuses}
+        self.assertEqual(by_provider["minerva"], "ok")
+        self.assertEqual(by_provider["vimm"], "blocked")
 
 
 if __name__ == "__main__":
