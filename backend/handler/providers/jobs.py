@@ -62,7 +62,7 @@ from utils.filesystem import COMPRESSED_FILE_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
-DISPATCHER_JOB_ID = "provider:dispatcher"
+DISPATCHER_JOB_ID = "provider_dispatcher"
 DISPATCHER_LOCK_KEY = "provider:dispatcher:running"
 
 _SIO_LOCK = threading.Lock()
@@ -189,7 +189,8 @@ def ensure_dispatcher() -> None:
     """Ensure the singleton provider dispatcher is scheduled on low_prio_queue."""
     try:
         existing = Job.fetch(DISPATCHER_JOB_ID, connection=redis_client)
-        if existing.get_status().value in ("queued", "started", "deferred", "scheduled"):
+        status_val = existing.get_status().value
+        if status_val in ("queued", "started", "deferred", "scheduled"):
             return
         existing.delete()
     except Exception:
@@ -204,7 +205,24 @@ def ensure_dispatcher() -> None:
             failure_ttl=86400,
         )
     except Exception as exc:
-        logger.warning("Failed to enqueue provider dispatcher: %s", exc)
+        logger.error("Failed to enqueue provider dispatcher: %s", exc)
+
+
+def ensure_dispatcher_if_pending() -> None:
+    """Self-heal: wake the dispatcher if DB has queued/orphaned jobs and no dispatcher holds the lock."""
+    try:
+        if redis_client.exists(DISPATCHER_LOCK_KEY):
+            return
+        with sync_session() as session:
+            has_pending = session.execute(
+                select(ProviderJobRecord.id)
+                .where(ProviderJobRecord.state.in_(("queued", "started")))
+                .limit(1)
+            ).scalar()
+        if has_pending:
+            ensure_dispatcher()
+    except Exception:
+        pass
 
 
 def enqueue(kind: str, name: str, payload: dict[str, Any], *, priority: int = 0) -> ProviderJob:

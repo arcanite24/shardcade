@@ -92,6 +92,8 @@ async def _remote_minerva_version() -> int | None:
 @protected_route(router.get, "/status", [Scope.TASKS_RUN])
 async def get_status(request: Request) -> ProviderStatus:
     assert_admin(request)
+    if ROM_PROVIDERS_ENABLED:
+        await run_in_threadpool(jobs.ensure_dispatcher_if_pending)
     state = await run_in_threadpool(minerva.index_status)
     torrent_configured = bool(PROVIDER_QBITTORRENT_URL)
     storage = await run_in_threadpool(jobs.storage_overview)
